@@ -299,6 +299,23 @@ function burrShiftPerStep(db, grinder) {
   return { value, learned: true, count: learned.count };
 }
 
+// "Kena target" = waktu DAN rasio masuk rentang jenis shot-nya (Espresso: 25–30
+// detik, 1:1,5–1:2,5). Itu patokan utama; rating cuma pemecah seri. Resep
+// lama tanpa data waktu/yield jatuh ke rating ≥9.
+function hitsShotTarget(r) {
+  const type = r.shotType || "Espresso";
+  const tr = SHOT_TIME_RANGE[type];
+  const rr = SHOT_RATIO_RANGE[type];
+  const d = parseFloat(r.dose);
+  const y = parseFloat(r.yield);
+  const t = parseFloat(r.time);
+  if (tr && rr && d > 0 && y > 0 && t > 0) {
+    const ratio = y / d;
+    return t >= tr[0] && t <= tr[1] && ratio >= rr[0] && ratio <= rr[1];
+  }
+  return r.rating != null && r.rating !== "" && Number(r.rating) >= 9;
+}
+
 function findBestRecipe(db, beanId, grinderId, machineId, shotType, targetDose, burr) {
   let pool = db.recipes.filter((r) => r.beanId === beanId && r.grinderId === grinderId);
   if (burr) pool = pool.filter((r) => recipeMatchesBurr(r, burr));
@@ -320,7 +337,22 @@ function findBestRecipe(db, beanId, grinderId, machineId, shotType, targetDose, 
       const d = parseFloat(r.dose);
       return !isNaN(d) && Math.abs(d - targetDose) <= 2;
     });
-    if (doseMatched.length > 0) matches = doseMatched;
+    if (doseMatched.length > 0) {
+      // Dose cocok hanya diprioritaskan kalau di situ sudah ada yang terbukti
+      // enak (default / rating ≥9). Kalau belum, dan di dose lain ada trial
+      // enak yang LEBIH BARU, acuan pindah ke trial enak itu (nanti
+      // dikoreksi ke dose target) — trial dose-cocok yang jelek dan lama
+      // (bean menua tiap hari) nggak boleh mengalahkannya.
+      const isSettled = (r) => r.isDefault || hitsShotTarget(r);
+      const newest = (list) => Math.max(...list.map((r) => new Date(r.date || 0).getTime()));
+      if (doseMatched.some(isSettled)) {
+        matches = doseMatched;
+      } else {
+        const otherSettled = matches.filter((r) => !doseMatched.includes(r) && isSettled(r));
+        matches =
+          otherSettled.length > 0 && newest(otherSettled) > newest(doseMatched) ? otherSettled : doseMatched;
+      }
+    }
   }
   // Kalau ada beberapa yang ditandai default (data lama bisa dobel), pakai
   // yang paling BARU — bukan "yang kebetulan pertama ketemu di array".
@@ -328,9 +360,13 @@ function findBestRecipe(db, beanId, grinderId, machineId, shotType, targetDose, 
   if (markedList.length > 0) {
     return markedList.slice().sort((a, b) => new Date(b.date || 0).getTime() - new Date(a.date || 0).getTime())[0];
   }
-  // Kalau ada yang udah beneran kebukti enak (rating ≥9), itu paling bisa
-  // dipercaya sebagai "jawaban terbaik sejauh ini" — walau belum ditandai
-  // default secara eksplisit.
+  // Yang KENA TARGET jenis shot-nya (waktu + rasio masuk rentang) paling bisa
+  // dipercaya — ambil yang paling BARU (bean menua tiap hari). Rating cuma
+  // jadi cadangan kalau belum ada yang kena target.
+  const onTarget = matches.filter(hitsShotTarget);
+  if (onTarget.length > 0) {
+    return onTarget.slice().sort((a, b) => new Date(b.date || 0).getTime() - new Date(a.date || 0).getTime())[0];
+  }
   const genuinelyGood = matches.filter((r) => r.rating != null && r.rating !== "" && Number(r.rating) >= 9);
   if (genuinelyGood.length > 0) {
     return genuinelyGood.reduce((best, r) => (Number(r.rating) > Number(best.rating) ? r : best));
@@ -651,24 +687,28 @@ function medianOf(arr) {
   return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2;
 }
 
-// Laju aliran target: median shot rating ≥9 di grinder+inner burr+jenis shot
-// yang sama (≥3 shot); kalau belum ada, dari titik tengah rasio ÷ waktu jenis
-// shot-nya.
+// Laju aliran target: median shot yang KENA TARGET jenis shot-nya (waktu +
+// rasio masuk rentang; ≥3 shot) di grinder+inner burr yang sama; rating tidak
+// dipakai. Kalau belum ada, dari titik tengah rasio ÷ waktu jenis shot-nya.
 function targetFlowFor(db, grinderId, burr, shotType) {
-  const good = db.recipes
+  const tr = SHOT_TIME_RANGE[shotType];
+  const rr = SHOT_RATIO_RANGE[shotType];
+  if (!rr || !tr) return null;
+  const hits = db.recipes
     .filter(
       (r) =>
         r.grinderId === grinderId &&
         (r.shotType || "Espresso") === shotType &&
-        recipeMatchesBurr(r, burr) &&
-        r.rating != null && r.rating !== "" && Number(r.rating) >= 9
+        recipeMatchesBurr(r, burr)
     )
+    .filter((r) => {
+      const t = parseFloat(r.time);
+      const ratio = parseFloat(r.yield) / parseFloat(r.dose);
+      return t >= tr[0] && t <= tr[1] && ratio >= rr[0] && ratio <= rr[1];
+    })
     .map(shotFlow)
     .filter((f) => f != null);
-  if (good.length >= 3) return { value: medianOf(good), learned: true, count: good.length };
-  const rr = SHOT_RATIO_RANGE[shotType];
-  const tr = SHOT_TIME_RANGE[shotType];
-  if (!rr || !tr) return null;
+  if (hits.length >= 3) return { value: medianOf(hits), learned: true, count: hits.length };
   return { value: (rr[0] + rr[1]) / 2 / ((tr[0] + tr[1]) / 2), learned: false, count: 0 };
 }
 
@@ -852,7 +892,7 @@ function predictSetting(db, beanId, grinderId, machineId, shotType, targetDose) 
       const d0 = parseFloat(exact0.dose);
       const s0 = parseFloat(exact0.setting);
       const time0 = new Date(exact0.date || 0).getTime();
-      const good = (r) => r.rating != null && r.rating !== "" && Number(r.rating) >= 9;
+      const good = (r) => hitsShotTarget(r);
       const newer = db.recipes
         .filter(
           (r) =>
@@ -920,8 +960,9 @@ function predictSetting(db, beanId, grinderId, machineId, shotType, targetDose) 
       : null;
     const evalSource = latestRetest || exact;
 
-    const ratingNum = evalSource.rating != null && evalSource.rating !== "" ? Number(evalSource.rating) : null;
-    const isSettled = ratingNum != null && ratingNum >= 9;
+    // "Settled" = waktu + rasio sudah masuk target jenis shot-nya (resep lama
+    // tanpa data waktu/yield: rating ≥9). Rating bukan penentu utama.
+    const isSettled = hitsShotTarget(evalSource);
     let adjustedSetting = null;
     let adjustmentBasis = null;
     if (!isSettled) {
@@ -1114,8 +1155,7 @@ function guessSettingRough(db, beanId, grinderId, targetGrinder, targetDose) {
       // (bean-nya nggak ada), jadi jangan sampai keliatan meyakinkan padahal
       // belum tentu bener. Kalau udah default/rating ≥9, tetap boleh dipakai
       // meski bean-nya udah habis — datanya udah kebukti valid.
-      const ratingNum = recipe.rating != null && recipe.rating !== "" ? Number(recipe.rating) : null;
-      const settled = recipe.isDefault || (ratingNum != null && ratingNum >= 9);
+      const settled = recipe.isDefault || hitsShotTarget(recipe);
       if (b.outOfStock && !settled) return null;
       return { bean: b, density, recipe, settingNum, crossBurr };
     })
@@ -3155,7 +3195,7 @@ function ShotCategoryBadge({ dose, yieldVal, time, intendedShotType, setting, gr
   let altText = "";
   // Trial yang rating-nya ≥9 itu udah "settled" — jangan disaranin geser,
   // biar konsisten sama kartu prediksi di atas.
-  const settledTrial = recipe && recipe.rating != null && recipe.rating !== "" && Number(recipe.rating) >= 9;
+  const settledTrial = recipe && hitsShotTarget(recipe);
   if (flagged && grinder && !settledTrial) {
     const base = parseFloat(setting);
     let delta = null;
@@ -3389,7 +3429,14 @@ function computePredictionDisplay(prediction, targetDose, grinder) {
           : ""
       }) ${prediction.superseded.better ? "digantikan percobaan terbaru yang lebih bagus" : "sudah dibantah percobaan terbaru"}`
     : null;
-  const doseAdjustText = doseAdjusted != null ? `Setting disesuaikan dari data dose ${prediction.recipe.dose}g ke target ~${targetDose}g` : null;
+  const doseAdjustText =
+    doseAdjusted != null
+      ? `Setting disesuaikan dari data dose ${prediction.recipe.dose}g${
+          prediction.recipe.date
+            ? " (" + new Date(prediction.recipe.date).toLocaleDateString("id-ID", { day: "numeric", month: "short" }) + ")"
+            : ""
+        } ke target ~${targetDose}g`
+      : null;
   return { exactBaseSetting, doseAdjusted, displaySetting, doseAdjustText, geserText, supersededText };
 }
 
