@@ -790,12 +790,29 @@ function computeFlowDelta(db, recipe, targetShotType, grinder, burr) {
   let source = null;
   let count = local.length;
 
-  const lows = local.filter((p) => p.f < tf.value).sort((a, b) => b.f - a.f);
-  const highs = local.filter((p) => p.f > tf.value).sort((a, b) => a.f - b.f);
-  const lo = lows[0];
-  const hi = highs[0];
-  if (lo && hi && hi.x > lo.x) {
-    const target = lo.x + ((tf.value - lo.f) / (hi.f - lo.f)) * (hi.x - lo.x);
+  // Interpolasi di ruas setting yang terdekat dengan trial ini: rata-ratakan
+  // laju per setting, urutkan menurut setting, cari ruas (dua setting
+  // bersebelahan) tempat laju naik MELEWATI target, pilih yang paling dekat
+  // dengan setting trial ini. Bukan "titik terdekat menurut laju", yang bisa
+  // melompati setting di tengah (mis. 1 → 2,5 padahal 1,5 sudah di atas target).
+  const bySetting = {};
+  local.forEach((p) => {
+    (bySetting[p.x] = bySetting[p.x] || []).push(p.f);
+  });
+  const pts = Object.keys(bySetting)
+    .map((k) => ({ x: parseFloat(k), f: bySetting[k].reduce((a, b2) => a + b2, 0) / bySetting[k].length }))
+    .sort((a, b2) => a.x - b2.x);
+  let best = null;
+  for (let i = 0; i + 1 < pts.length; i++) {
+    const p1 = pts[i];
+    const p2 = pts[i + 1];
+    if (p1.f < tf.value && p2.f >= tf.value) {
+      const dist = Math.min(Math.abs(p1.x - x0), Math.abs(p2.x - x0));
+      if (!best || dist < best.dist) best = { p1, p2, dist };
+    }
+  }
+  if (best) {
+    const target = best.p1.x + ((tf.value - best.p1.f) / (best.p2.f - best.p1.f)) * (best.p2.x - best.p1.x);
     delta = target - x0;
     source = "interpolasi";
   }
